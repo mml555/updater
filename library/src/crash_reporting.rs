@@ -289,6 +289,7 @@ fn arm_locked(state: &mut CaptureState, storage_dir: &Path) {
                 }
                 state.armed_path = Some(path);
                 EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
+                crate::crash_stack::refresh_images();
                 CRASH_CAPTURE_ENABLED.store(true, Ordering::Release);
                 unix_signals::install();
             }
@@ -328,6 +329,14 @@ pub fn resume() {
     state.paused = false;
     if let Some(storage_dir) = state.enabled_storage_dir.clone() {
         arm_locked(&mut state, &storage_dir);
+        // Dart is about to start, so the release snapshot is mapped by now.
+        // `arm_locked` returns early when capture is already armed, so look
+        // the images up here too: the Route B engine does not reach the
+        // launch-start refresh before Dart runs.
+        #[cfg(unix)]
+        if is_armed() {
+            crate::crash_stack::refresh_images();
+        }
     }
 }
 
@@ -430,6 +439,16 @@ fn write_record_to_fd(record: &CrashRecordV1) {
     }
 }
 
+/// Looks up the engine and release images again, once the engine has loaded
+/// the release snapshot, so the signal handler can measure frames in it.
+/// Not async-signal-safe.
+pub fn refresh_images() {
+    #[cfg(unix)]
+    if is_armed() {
+        crate::crash_stack::refresh_images();
+    }
+}
+
 /// Reads and removes `{storage_dir}/pending_crash.bin` if present and valid.
 pub fn take_pending_crash(storage_dir: &Path) -> Option<CrashRecordV1> {
     let path = pending_crash_path(storage_dir);
@@ -486,7 +505,9 @@ mod unix_signals {
         });
     }
 
-    pub(super) fn write_signal_record(sig: libc::c_int) {
+    /// Writes a record of signal `sig` with the crashing thread's stack,
+    /// walked from `ucontext` (null records no frames).
+    pub(super) fn write_signal_record(sig: libc::c_int, ucontext: *mut libc::c_void) {
         if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
             || EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire)
         {
@@ -498,13 +519,17 @@ mod unix_signals {
         }
         let raw_time = unsafe { libc::time(std::ptr::null_mut()) };
         let timestamp = if raw_time > 0 { raw_time as u64 } else { 0 };
+        let mut image_kinds = [0u8; MAX_CRASH_FRAMES];
+        let mut pc_offsets = [0u64; MAX_CRASH_FRAMES];
+        let frame_count =
+            unsafe { crate::crash_stack::capture(ucontext, &mut image_kinds, &mut pc_offsets) };
         let record = CrashRecordV1 {
             patch_number: ACTIVE_PATCH_NUMBER.load(Ordering::Relaxed),
             exception_class_id: 0,
             signal: sig as u8,
-            frame_count: 0,
-            image_kinds: [0; MAX_CRASH_FRAMES],
-            pc_offsets: [0; MAX_CRASH_FRAMES],
+            frame_count,
+            image_kinds,
+            pc_offsets,
             timestamp,
         };
         let bytes = record.to_bytes();
@@ -602,25 +627,25 @@ mod unix_signals {
         match previous_action(prev) {
             PreviousAction::Ignore => {
                 if sig == libc::SIGABRT {
-                    write_signal_record(sig);
+                    write_signal_record(sig, ucontext);
                 }
             }
             PreviousAction::Default => {
-                write_signal_record(sig);
+                write_signal_record(sig, ucontext);
                 run_default_action(sig, prev);
             }
             PreviousAction::SigInfo(f) => {
                 let before = current_handler(sig);
                 f(sig, info, ucontext);
                 if is_going_down(sig, before) {
-                    write_signal_record(sig);
+                    write_signal_record(sig, ucontext);
                 }
             }
             PreviousAction::Plain(f) => {
                 let before = current_handler(sig);
                 f(sig);
                 if is_going_down(sig, before) {
-                    write_signal_record(sig);
+                    write_signal_record(sig, ucontext);
                 }
             }
         }
@@ -885,7 +910,7 @@ mod tests {
         arm(tmp.path());
 
         // Signal-only crash writes a valid SBCR v1 record with the signal number.
-        unix_signals::write_signal_record(libc::SIGSEGV);
+        unix_signals::write_signal_record(libc::SIGSEGV, std::ptr::null_mut());
         let sig_record = take_pending_crash(tmp.path()).expect("signal crash should persist");
         assert_eq!(sig_record.patch_number, 7);
         assert_eq!(sig_record.signal, libc::SIGSEGV as u8);
@@ -901,7 +926,7 @@ mod tests {
             &[CrashImageKind::Vmcode as u8],
             &[0x4008],
         );
-        unix_signals::write_signal_record(libc::SIGABRT);
+        unix_signals::write_signal_record(libc::SIGABRT, std::ptr::null_mut());
         let record = take_pending_crash(tmp.path()).expect("explicit signal crash should persist");
         assert_eq!(record.exception_class_id, 0);
         assert_eq!(record.signal, libc::SIGABRT as u8);
@@ -925,7 +950,7 @@ mod tests {
         report_crash_from_c_api(42, 0, 1, &[CrashImageKind::Vmcode as u8], &[0x4008]);
         assert!(!EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire));
 
-        unix_signals::write_signal_record(libc::SIGSEGV);
+        unix_signals::write_signal_record(libc::SIGSEGV, std::ptr::null_mut());
         let record = take_pending_crash(tmp.path()).expect("later SIGSEGV should persist");
         assert_eq!(record.patch_number, 9);
         assert_eq!(record.exception_class_id, 0);
@@ -935,7 +960,7 @@ mod tests {
         // Repeat with SIGABRT after another non-fatal Dart report.
         arm(tmp.path());
         report_crash_from_c_api(17, 0, 1, &[CrashImageKind::Release as u8], &[0x1234]);
-        unix_signals::write_signal_record(libc::SIGABRT);
+        unix_signals::write_signal_record(libc::SIGABRT, std::ptr::null_mut());
         let record = take_pending_crash(tmp.path()).expect("later SIGABRT should persist");
         assert_eq!(record.patch_number, 9);
         assert_eq!(record.signal, libc::SIGABRT as u8);
@@ -957,7 +982,7 @@ mod tests {
         assert!(!is_armed());
         report_crash_from_c_api(11, 0, 1, &[CrashImageKind::Release as u8], &[0x100]);
         #[cfg(unix)]
-        unix_signals::write_signal_record(libc::SIGSEGV);
+        unix_signals::write_signal_record(libc::SIGSEGV, std::ptr::null_mut());
         assert!(!pending_crash_path(tmp.path()).exists());
 
         resume();
