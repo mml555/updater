@@ -178,16 +178,23 @@ impl CrashRecordV1 {
     }
 
     /// Computes `sha256(release_version + patch_number + pcs)` as lowercase hex
-    /// for local and server deduplication.
+    /// for local and server deduplication. Signal-only records with no frames
+    /// mix in the signal number so distinct signals do not collide.
     pub fn dedup_hash(&self, release_version: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(release_version.as_bytes());
         hasher.update(b":");
         hasher.update(self.patch_number.to_le_bytes());
         hasher.update(b":");
-        for frame in self.frames() {
-            hasher.update([frame.image_kind as u8]);
-            hasher.update(frame.pc_offset.to_le_bytes());
+        let frames = self.frames();
+        if frames.is_empty() && self.signal != 0 {
+            hasher.update(b"sig:");
+            hasher.update([self.signal]);
+        } else {
+            for frame in frames {
+                hasher.update([frame.image_kind as u8]);
+                hasher.update(frame.pc_offset.to_le_bytes());
+            }
         }
         hasher
             .finalize()
@@ -322,6 +329,14 @@ pub fn resume() {
     state.paused = false;
     if let Some(storage_dir) = state.enabled_storage_dir.clone() {
         arm_locked(&mut state, &storage_dir);
+        // Dart is about to start, so the release snapshot is mapped by now.
+        // `arm_locked` returns early when capture is already armed, so look
+        // the images up here too: the Route B engine does not reach the
+        // launch-start refresh before Dart runs.
+        #[cfg(unix)]
+        if is_armed() {
+            crate::crash_stack::refresh_images();
+        }
     }
 }
 
@@ -792,6 +807,22 @@ mod tests {
         disarm(tmp.path());
         assert!(!is_armed());
         reset_for_test();
+    }
+
+    #[test]
+    fn signal_only_dedup_hash_distinguishes_signals() {
+        let base = CrashRecordV1 {
+            patch_number: 2,
+            exception_class_id: 0,
+            signal: 11,
+            frame_count: 0,
+            image_kinds: [0; MAX_CRASH_FRAMES],
+            pc_offsets: [0; MAX_CRASH_FRAMES],
+            timestamp: 0,
+        };
+        let mut other = base.clone();
+        other.signal = 6;
+        assert_ne!(base.dedup_hash("1.0.0+1"), other.dedup_hash("1.0.0+1"));
     }
 
     #[cfg(unix)]

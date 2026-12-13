@@ -744,12 +744,13 @@ pub struct CreateCrashReportRequest {
 
 impl CreateCrashReportRequest {
     /// Builds a crash report payload from a parsed `SBCR` v1 record.
-    /// Returns `None` when the record has no frames in an image the server
-    /// can symbolicate: the server refuses such a report, since a signal
-    /// number alone tells a developer nothing to act on.
+    /// Returns `None` when the record carries neither valid frames nor a signal.
+    /// Unlike upstream's server, the self-hosted server stores a signal-only
+    /// report, so a crash whose stack the walk could not measure (in libc, a
+    /// third-party library, or past omitted frame pointers) is still sent.
     pub fn from_record(config: &UpdateConfig, record: &CrashRecordV1) -> Option<Self> {
         let frames = record.frames();
-        if frames.is_empty() {
+        if frames.is_empty() && record.signal_opt().is_none() {
             return None;
         }
         Some(Self {
@@ -1792,13 +1793,20 @@ mod tests {
         };
         assert!(super::CreateCrashReportRequest::from_record(&config, &empty).is_none());
 
-        // A signal with no frames the server can symbolicate isn't sent:
-        // the server refuses it.
+        // A signal with no frames is still sent: the self-hosted server
+        // stores it.
         let sig_record = crate::crash_reporting::CrashRecordV1 {
             signal: 11,
             ..empty.clone()
         };
-        assert!(super::CreateCrashReportRequest::from_record(&config, &sig_record).is_none());
+        let req = super::CreateCrashReportRequest::from_record(&config, &sig_record)
+            .expect("signal-only record should build request");
+        assert_eq!(req.signal, Some(11));
+        assert!(req.frames.is_empty());
+        assert_eq!(
+            req.dedup_hash,
+            sig_record.dedup_hash(&config.release_version)
+        );
 
         let mut image_kinds = [0; crate::crash_reporting::MAX_CRASH_FRAMES];
         let mut pc_offsets = [0; crate::crash_reporting::MAX_CRASH_FRAMES];
